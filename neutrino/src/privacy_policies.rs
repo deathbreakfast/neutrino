@@ -239,3 +239,111 @@ impl PolicyEvaluator for SecretVersionPermissionPolicyRaw {
         self
     }
 }
+
+/// Audit event rows: Read needs `Maintain` or `Audit`; Create needs any action on the secret.
+///
+/// Activity names who read a secret and who was refused, so only the secret's owners and
+/// people an owner granted See activity may read it. Anyone who can act on the secret may
+/// append, so a View-only reader's refused reveal still records its denial under their own
+/// session.
+pub const NEUTRINO_SECRET_AUDIT_EVENT_ENTITY: SecretActionPolicyRaw = SecretActionPolicyRaw {
+    rule_name: "neutrino::NEUTRINO_SECRET_AUDIT_EVENT_ENTITY",
+    kind: NEUTRINO_SECRET,
+    id_field: "secret_id",
+    read: &[ResourceAction::Maintain, ResourceAction::Audit],
+    create: ResourceAction::WITH_REVEAL,
+    update: &[],
+    delete: &[],
+};
+
+/// Audit chain head rows: anyone who may append an audit event may read and move the head.
+pub const NEUTRINO_SECRET_AUDIT_HEAD_ENTITY: SecretActionPolicyRaw = SecretActionPolicyRaw {
+    rule_name: "neutrino::NEUTRINO_SECRET_AUDIT_HEAD_ENTITY",
+    kind: NEUTRINO_SECRET,
+    id_field: "secret_id",
+    read: ResourceAction::WITH_REVEAL,
+    create: ResourceAction::WITH_REVEAL,
+    update: ResourceAction::WITH_REVEAL,
+    delete: &[],
+};
+
+/// Version metadata rows (no ciphertext): Read→View, Create→Edit, Delete→Delete.
+pub const NEUTRINO_SECRET_VERSION_META_ENTITY: SecretActionPolicyRaw = SecretActionPolicyRaw {
+    rule_name: "neutrino::NEUTRINO_SECRET_VERSION_META_ENTITY",
+    kind: NEUTRINO_SECRET,
+    id_field: "secret_id",
+    read: &[ResourceAction::View],
+    create: &[ResourceAction::Edit],
+    update: &[],
+    delete: &[ResourceAction::Delete],
+};
+
+/// Per-operation gate on a secret's satellite rows: allows the operation when the viewer
+/// holds any of the listed actions on the row's secret. An empty list denies.
+#[derive(Debug, Clone)]
+pub struct SecretActionPolicyRaw {
+    /// Valence privacy rule name.
+    pub rule_name: &'static str,
+    /// Parent secret kind.
+    pub kind: ResourceKindDescriptor,
+    /// JSON field holding the bare parent secret id.
+    pub id_field: &'static str,
+    /// Actions any one of which allows Read.
+    pub read: &'static [ResourceAction],
+    /// Actions any one of which allows Create.
+    pub create: &'static [ResourceAction],
+    /// Actions any one of which allows Update.
+    pub update: &'static [ResourceAction],
+    /// Actions any one of which allows Delete.
+    pub delete: &'static [ResourceAction],
+}
+
+impl SecretActionPolicyRaw {
+    const fn actions_for_op(&self, op: PrivacyOperation) -> &'static [ResourceAction] {
+        match op {
+            PrivacyOperation::Read => self.read,
+            PrivacyOperation::Create => self.create,
+            PrivacyOperation::Update => self.update,
+            PrivacyOperation::Delete => self.delete,
+        }
+    }
+}
+
+#[async_trait]
+impl PolicyEvaluator for SecretActionPolicyRaw {
+    fn name(&self) -> &'static str {
+        self.rule_name
+    }
+
+    fn description(&self) -> Option<&'static str> {
+        Some("Neutrino secret satellite gate: any listed action on the parent secret (raw walks)")
+    }
+
+    async fn evaluate(
+        &self,
+        op: PrivacyOperation,
+        record: &serde_json::Value,
+        actor: &dyn ActorContext,
+        v: &Valence,
+    ) -> Result<bool> {
+        let viewer = actor_from_context(actor)?;
+        if viewer.is_system() {
+            return Ok(true);
+        }
+        let Some(raw_id) = record.get(self.id_field).and_then(resource_id_from_value) else {
+            return Ok(false);
+        };
+        let resource_id = raw_id.strip_prefix("neutrino_secret:").unwrap_or(raw_id);
+        for action in self.actions_for_op(op) {
+            let name = permission_name(self.kind, resource_id, *action);
+            if actor_can_raw(v, &name).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}

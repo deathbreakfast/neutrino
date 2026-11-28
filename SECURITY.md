@@ -121,11 +121,23 @@ audit append fails, the API returns an error (fail closed). Read paths (`get`,
 `reveal`) log the failure and continue so availability is not blocked by audit
 storage outages.
 
-Denial-path audit rows require an **already-System** Valence sink on
-[`ValenceSealedStore`](neutrino/src/sealed_store.rs) (host boot). 
-`append_denial_audit_event` refuses mid-request elevation — denied session actors
-cannot forge the chain via `defer_to_edge` create. Success-path audits keep the
-session actor.
+Every audit row is appended under the caller's own Valence; nothing elevates. The
+audit table's create rule allows any principal holding an action on the secret (View,
+Reveal, Edit, Delete, Maintain or Audit), so a View-only reader's refused reveal records
+its denial under their session. A caller with no action on the secret cannot append; the
+vault logs that instead. Rows are append-only (update and delete are System-only).
+
+Each append links to the id in the secret's
+[`NeutrinoSecretAuditHead`](neutrino/schemas/neutrino_secret_audit_head_valence_schema.rs)
+row, which the same principals may read and move, so the chain does not depend on whether
+the caller may read the audit rows. Reading audit rows needs `Maintain` or `Audit` on the
+secret ([`list_secret_activity`](neutrino/src/vault.rs)).
+
+Trade-off: a principal holding any action on a secret can write a well-formed audit row,
+with any actor text, straight through Valence, or move the head and fork the chain. Before
+this rule only Edit holders could. Both leave evidence: rows cannot be changed or removed,
+and [`verify_audit_chain`](neutrino/src/audit.rs) reports a fork. The chain is evidence
+of tampering, not proof of authorship.
 
 `ListedSecret` omits `owner_subject_json` so product list DTOs cannot leak owner
 subject by field copy (`tests/no_elevate_path_gate.rs`).

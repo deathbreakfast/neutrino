@@ -13,6 +13,7 @@
 //! | Trait + request types | [`secret_store`] |
 //! | Valence-backed store | [`ValenceSealedStore`] / [`sealed_store`] (feature `ssr`) |
 //! | Product / UI vault API | [`vault`] (feature `ssr`) |
+//! | Secret page reads + rename | [`list_secret_versions`], [`list_secret_activity`], [`secret_abilities`], [`list_secret_abilities`], [`rename_secret`] |
 //! | Gauge per-secret authz | [`actor_can_secret`], [`ensure_secret_permission_bundle`] |
 //! | Gauge bootstrap + create gate | [`create_initial_neutrino_groups`], [`CREATE_NEUTRINO_SECRETS`] |
 //! | Master key env / KMS / HSM unwrap | [`key_source`] / [`resolve_master_key`] / [`MasterKeyError`] |
@@ -46,6 +47,13 @@
 //!   new plaintext under the same secret id. [Get started](#rotate-secret).
 //! - **Secret deletion** — Remove a secret row and every version ciphertext after
 //!   authorization checks. [Get started](#delete-secret).
+//! - **Secret page reads** — Version history without values ([`list_secret_versions`], needs
+//!   View), activity for owners and people granted See activity ([`list_secret_activity`],
+//!   needs Maintain or Audit), and which actions the caller holds on one secret or all of
+//!   them ([`secret_abilities`], [`list_secret_abilities`]). [Get started](#secret-page-reads).
+//! - **Secret rename** — Change a secret's name and kind with [`rename_secret`] (needs Edit);
+//!   the scope path and id stay, and the activity records the old and new name.
+//!   [Get started](#secret-page-reads).
 //! - **Env secret seeder** — Copies bootstrap-classified env material into the
 //!   sealed store on first boot and emits `scoped_credentials_refs_json`.
 //!   [Get started](#bootstrap-env-seed).
@@ -181,8 +189,8 @@
 //! ## Secret access model
 //!
 //! Neutrino splits **metadata** (any authenticated user may list secret names and ids)
-//! from **payload and mutations** (Gauge `neutrino_secret.{id}.{View|Reveal|Edit|Delete|Maintain}`
-//! checked inside Valence privacy on every ciphertext read and write). Super User
+//! from **payload and mutations** (Gauge `neutrino_secret.{id}.{View|Reveal|Edit|Delete|Maintain|Audit}`
+//! checked inside Valence privacy on every ciphertext read and write; `Audit` gates activity). Super User
 //! (`super_user_group`) is unconditional break-glass on every secret. After umbrella
 //! narrowing, `neutrino.secret.viewers` / `.operators` no longer grant per-secret access —
 //! use explicit grants or the per-secret owners group (`rp_owners_neutrino_secret_{id}`).
@@ -433,6 +441,40 @@
 //! vault, or a `scope_prefix` — [filter vault list](#filter-vault-list-by-scope-prefix)), or
 //! return to [seal or put](#seal-or-put-secret).
 //!
+//! ## Secret page reads
+//!
+//! A secret's page shows its versions, its activity and the buttons the caller may press.
+//! Every call runs on the session Valence and checks Gauge on that actor.
+//!
+//! **Prerequisites:** `feature = "ssr"`, Gauge catalog seeded at boot
+//! ([`create_initial_neutrino_groups`]), a session Valence.
+//!
+//! ```ignore
+//! use neutrino::{
+//!     list_secret_abilities, list_secret_activity, list_secret_versions, rename_secret,
+//!     secret_abilities, ActivityFilter,
+//! };
+//!
+//! let can = secret_abilities(&session_v, &secret_id).await?;
+//! let versions = list_secret_versions(&session_v, &secret_id).await?; // View; no values
+//! if can.maintain || can.audit {
+//!     let page = list_secret_activity(&session_v, &secret_id, ActivityFilter::default(), None, 50)
+//!         .await?;
+//!     let _older = page.next_cursor; // pass back as `cursor` for the next page
+//! }
+//! if can.edit {
+//!     rename_secret(&session_v, &secret_id, "SMTP relay", "smtp").await?;
+//! }
+//! let per_row = list_secret_abilities(&session_v).await?; // one Gauge walk per action
+//! assert_eq!(per_row.get(&secret_id), Some(&can));
+//! assert!(versions.iter().filter(|v| v.current).count() <= 1);
+//! ```
+//!
+//! Activity is for the secret's owners (Maintain) and people an owner granted See activity
+//! (Audit); everyone else gets [`NeutrinoError::AccessDenied`]. A refused reveal shows up
+//! there as `ReadRefused`. Next: [grant access](#grant-access-to-a-secret), or
+//! [reveal an older version](#reveal-secret).
+//!
 //! ## Bootstrap env seed
 //!
 //! [`seed_bootstrap_secrets_from_env`] copies bootstrap-classified env material into
@@ -655,13 +697,16 @@ pub use secret_backend::{
 pub use secret_store::{SecretId, SecretRef, SecretVersionId};
 #[cfg(feature = "ssr")]
 pub use vault::{
-    create_vault_secret, delete_vault_secret, list_vault_secrets, neutrino_vault_ping,
-    reveal_vault_secret, rotate_vault_secret, store_from_valence, store_from_valence_for_request,
-    RevealedVaultSecret, VaultSecretRow,
+    create_vault_secret, delete_vault_secret, list_secret_abilities, list_secret_activity,
+    list_secret_versions, list_vault_secrets, neutrino_vault_ping, rename_secret,
+    reveal_vault_secret, rotate_vault_secret, secret_abilities, store_from_valence,
+    store_from_valence_for_request, ActivityFilter, Outcome, Page, RefusalReason, RenameDetail,
+    RevealedVaultSecret, SecretAbilities, SecretActivityAction, SecretActivityRow,
+    SecretVersionRow, VaultSecretRow,
 };
 #[cfg(feature = "ssr")]
 pub use vault_gauge::{
     actor_can_secret, assert_neutrino_catalog_seeded, create_initial_neutrino_groups,
-    ensure_secret_permission_bundle, RequestActor, CREATE_NEUTRINO_SECRETS, NEUTRINO_SECRET,
-    NEUTRINO_SECRET_RESOURCE,
+    ensure_secret_permission_bundle, prepare_existing_secrets, RequestActor,
+    CREATE_NEUTRINO_SECRETS, NEUTRINO_SECRET, NEUTRINO_SECRET_RESOURCE,
 };

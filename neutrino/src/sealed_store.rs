@@ -16,7 +16,9 @@ use valence::Valence;
 
 use crate::crypto;
 use crate::error::{NeutrinoError, NeutrinoResult};
-use crate::generated::{NeutrinoSecret, NeutrinoSecretVersion, NeutrinoSecretVersionStatus};
+use crate::generated::{
+    NeutrinoSecret, NeutrinoSecretVersion, NeutrinoSecretVersionMeta, NeutrinoSecretVersionStatus,
+};
 use crate::instrumentation::{
     append_denial_audit_event, append_valence_audit_event, current_secret_access_caller,
     record_secret_access, viewer_key_from_actor, SecretAccessRecord,
@@ -86,7 +88,7 @@ pub async fn list_secrets(
         .collect())
 }
 
-fn normalize_owner_subject_value(v: serde_json::Value) -> serde_json::Value {
+pub(crate) fn normalize_owner_subject_value(v: serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
@@ -108,7 +110,78 @@ fn salt_for(secret_id: &str, ver: i64) -> Vec<u8> {
     format!("{secret_id}|v{ver}").into_bytes()
 }
 
-fn audit_actor_from_valence(valence: &Valence) -> String {
+/// Primary key of the version-metadata row for `secret_id` at `version`.
+pub(crate) fn version_meta_id(secret_id: &str, version: i64) -> String {
+    format!("{secret_id}_v{version}")
+}
+
+/// Record who stored `version` and when, readable with View (no ciphertext).
+async fn write_version_meta(
+    valence: &Valence,
+    secret_id: &str,
+    version: i64,
+    stored_by: &str,
+    stored_at: DateTime<Utc>,
+) -> NeutrinoResult<()> {
+    let row = NeutrinoSecretVersionMeta::new(
+        RecordId::new("neutrino_secret", secret_id),
+        secret_id.to_string(),
+        version,
+        stored_by.to_string(),
+        stored_at,
+    )
+    .map_err(|e| NeutrinoError::service("version_meta", e))?;
+    NeutrinoSecretVersionMeta::upsert(version_meta_id(secret_id, version).as_str(), row, valence, valence::use_!(r"When the vault **stores a new version of a secret**, we record **who stored it and when**—never the secret itself—so people who can see the secret can follow its version history."))
+        .await
+        .map_err(|e| NeutrinoError::service("version_meta", e))?;
+    Ok(())
+}
+
+/// Version-metadata rows for one secret, as the caller may read them.
+pub(crate) async fn list_version_meta(
+    valence: &Valence,
+    secret_id: &str,
+) -> NeutrinoResult<Vec<NeutrinoSecretVersionMeta>> {
+    NeutrinoSecretVersionMeta::query(valence, valence::use_!(r"When someone opens a secret's **version history**, we list **who stored each version and when**—never the secret itself—for people who can see that secret."))
+        .where_secret_id(valence::StringPredicate::Equals(secret_id.to_string()))
+        .await
+        .map_err(|e| NeutrinoError::service("version_meta", e))
+}
+
+/// Write any missing version-metadata rows from the sealed version rows.
+///
+/// Reading version rows needs Reveal, so boot backfill and vault import call this with the
+/// handle they already run as.
+pub(crate) async fn backfill_version_meta(
+    valence: &Valence,
+    secret_id: &str,
+) -> NeutrinoResult<()> {
+    let have: std::collections::HashSet<i64> = list_version_meta(valence, secret_id)
+        .await?
+        .iter()
+        .map(|m| *m.version_num())
+        .collect();
+    let rows = NeutrinoSecretVersion::query(valence, valence::use_!(r"When the vault **fills in version history for an existing secret**, we read each **sealed version's number, author and time**—not the secret itself—to record who stored it and when."))
+        .where_secret_id(RecordPredicate::Equals(RecordId::new("neutrino_secret", secret_id)))
+        .await
+        .map_err(|e| NeutrinoError::service("version_meta", e))?;
+    for row in rows {
+        if have.contains(row.version_num()) {
+            continue;
+        }
+        write_version_meta(
+            valence,
+            secret_id,
+            *row.version_num(),
+            row.created_by(),
+            *row.created_at(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn audit_actor_from_valence(valence: &Valence) -> String {
     match valence.actor().user_id() {
         Some(user_id) => user_id.to_string(),
         None => match valence.actor() {
@@ -221,6 +294,33 @@ async fn emit_access(
     }
 }
 
+/// Record a reveal the vault refused before reaching the store (no Reveal grant): Spectra
+/// access telemetry plus a `denied` audit row under the store's own Valence.
+///
+/// The audit append is best effort, as for every read: a caller with no action on the
+/// secret at all cannot append, and that failure is logged.
+pub(crate) async fn record_refused_reveal(
+    store: &ValenceSealedStore,
+    secret_id: &str,
+    version_num: i64,
+    scope_path: &str,
+    secret_name: &str,
+) -> NeutrinoResult<()> {
+    let actor = audit_actor_for_store(store);
+    emit_access(
+        store,
+        "get",
+        actor.as_str(),
+        secret_id,
+        version_num,
+        scope_path,
+        secret_name,
+        "denied",
+        crate::vault::REFUSAL_NO_ACCESS,
+    )
+    .await
+}
+
 /// Production store: encrypts with `NEUTRINO_MASTER_KEY`, persists via Valence models.
 pub struct ValenceSealedStore {
     /// Valence handle used for model reads/writes and denial audit appends.
@@ -309,6 +409,21 @@ impl SecretStore for ValenceSealedStore {
             let _ =
                 delete_secret_permission_bundle(self.valence.as_ref(), persisted_id.as_str()).await;
             return Err(NeutrinoError::service("valence", e));
+        }
+        if let Err(e) = write_version_meta(
+            self.valence.as_ref(),
+            persisted_id.as_str(),
+            ver,
+            req.owner_actor.as_str(),
+            now,
+        )
+        .await
+        {
+            // Deleting the secret cascades to the version row just written.
+            let _ = NeutrinoSecret::delete_now(persisted_id.as_str(), self.valence.as_ref(), valence::use_!(r"When an app or operator **adds a secret to the Neutrino vault**, we store its **name, where it applies, what kind it is, and which version is current**—not the secret itself—so people and services that are allowed can find and manage it later.")).await;
+            let _ =
+                delete_secret_permission_bundle(self.valence.as_ref(), persisted_id.as_str()).await;
+            return Err(e);
         }
 
         emit_access(
@@ -524,6 +639,7 @@ impl SecretStore for ValenceSealedStore {
         NeutrinoSecretVersion::create(new_ver_row, self.valence.as_ref(), valence::use_!(r"When we **write that secret into the vault**, we **save one sealed version**: the **encrypted secret** plus what is needed to unlock it later. The vault **encrypts the secret with the master key** before this save; later, only callers who are allowed can **unlock it in memory on the server**—not other tenants, and not as a downloadable plaintext file in this step."))
             .await
             .map_err(|e| NeutrinoError::service("valence", e))?;
+        write_version_meta(self.valence.as_ref(), sid, new_ver, actor, now).await?;
 
         old_row
             .get_mutable(self.valence.as_ref(), valence::use_!(r"In **Neutrino sealed vault**, we **update this data** so later steps see the latest values for this workflow. Callers allowed for **Neutrino sealed vault** use the updated data; this is not a public export of unrelated fields."))

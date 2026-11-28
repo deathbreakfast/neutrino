@@ -26,7 +26,9 @@ use crate::generated::{
     NeutrinoSecret, NeutrinoSecretAuditEvent, NeutrinoSecretAuditEventOutcome,
     NeutrinoSecretVersion, NeutrinoSecretVersionStatus,
 };
+use crate::instrumentation::{backfill_audit_head, delete_audit_head};
 use crate::key_source::clear_master_key_cache;
+use crate::sealed_store::backfill_version_meta;
 use crate::vault_gauge::{delete_secret_permission_bundle, ensure_secret_permission_bundle};
 
 /// One `neutrino_secret` row.
@@ -94,6 +96,10 @@ pub struct TransferAuditEvent {
     pub error_message: String,
     /// Event time.
     pub ts: DateTime<Utc>,
+    /// Extra facts outside the hash (a rename's names); `null` for most events and for
+    /// bundles exported before the field existed.
+    #[serde(default)]
+    pub detail: serde_json::Value,
 }
 
 /// Everything needed to rebuild a vault on another host. Holds no key material.
@@ -239,6 +245,7 @@ pub async fn export_bundle(valence: &Valence) -> NeutrinoResult<TransferBundle> 
             outcome: outcome_str(e.outcome()).to_string(),
             error_message: e.error_message().clone(),
             ts: *e.ts(),
+            detail: e.detail().clone(),
         });
     }
     bundle.secrets.sort_by(|a, b| a.id.cmp(&b.id));
@@ -393,11 +400,17 @@ pub async fn import_bundle(
             outcome_parse(e.outcome.as_str())?,
             e.error_message.clone(),
             e.ts,
+            e.detail.clone(),
         )
         .map_err(|e| svc("import_bundle", e))?;
         NeutrinoSecretAuditEvent::upsert(e.id.as_str(), row, valence, valence::use_!(r"When an operator **moves the Neutrino vault to a new host**, we save the **audit events** exactly as received so the tamper-evident chain still verifies."))
             .await
             .map_err(|e| svc("import_bundle", e))?;
+    }
+    // Version history and chain heads are derived rows: rebuild them from what was imported.
+    for s in &bundle.secrets {
+        backfill_version_meta(valence, s.id.as_str()).await?;
+        backfill_audit_head(valence, s.id.as_str()).await?;
     }
     Ok(ImportReport {
         secrets: bundle.secrets.len(),
@@ -409,7 +422,8 @@ pub async fn import_bundle(
 /// Delete the exported secrets, versions, audit events and Gauge bundles from this host and
 /// drop the cached master key. The caller removes the key from its own env or file.
 ///
-/// Audit rows are deleted by id because the secret delete only nulls their parent link.
+/// Audit rows are deleted by id because the secret delete only nulls their parent link, and
+/// chain heads because they have no parent link at all.
 ///
 /// # Errors
 ///
@@ -421,6 +435,7 @@ pub async fn purge_exported(valence: &Valence, bundle: &TransferBundle) -> Neutr
             .map_err(|e| svc("purge_exported", e))?;
     }
     for s in &bundle.secrets {
+        delete_audit_head(valence, s.id.as_str()).await?;
         // `delete_now` (not queued `delete`): finalize must see the old copy gone before it drops the key.
         NeutrinoSecret::delete_now(s.id.as_str(), valence, valence::use_!(r"When an operator **finishes moving the Neutrino vault**, we delete the old host's secrets and their sealed versions so no copy stays behind."))
             .await
@@ -454,6 +469,7 @@ mod tests {
                 outcome: "ok".into(),
                 error_message: String::new(),
                 ts,
+                detail: serde_json::Value::Null,
             }
         };
         let e1 = mk("genesis", "put");

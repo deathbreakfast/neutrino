@@ -15,6 +15,7 @@ use valence::{Actor, Model, Valence};
 
 use crate::canonical_secret_id::canonical_secret_id;
 use crate::error::{NeutrinoError, NeutrinoResult};
+use crate::generated::NeutrinoSecret;
 use crate::sealed_store::ValenceSealedStore;
 
 /// The Neutrino secret resource kind, as Gauge sees it.
@@ -67,7 +68,14 @@ const NEUTRINO_CATALOG_DOMAIN_ID: &str = "rp_catalog_neutrino_secret";
 
 /// Ensure Neutrino secret default groups and `CreateNeutrinoSecrets`.
 ///
-/// Call once during **host wiring** before serving Neutrino seal/put APIs. Idempotent.
+/// Call once during **host wiring** before serving Neutrino seal/put APIs, with the boot
+/// handle the host seeds Gauge with. Idempotent. It also brings secrets stored before this
+/// release up to date; see [`prepare_existing_secrets`].
+///
+/// # Errors
+///
+/// Returns [`ResourcePermissionError`] when seeding the catalog or preparing an existing
+/// secret fails.
 pub async fn create_initial_neutrino_groups(v: &Valence) -> Result<(), ResourcePermissionError> {
     seed_resource_kind_catalog(
         v,
@@ -76,7 +84,64 @@ pub async fn create_initial_neutrino_groups(v: &Valence) -> Result<(), ResourceP
         "Neutrino secret create",
         "rp_perm_create_neutrino_secrets",
     )
-    .await
+    .await?;
+    prepare_existing_secrets(v)
+        .await
+        .map_err(|e| ResourcePermissionError::GaugeService {
+            kind: NEUTRINO_SECRET.prefix.to_string(),
+            resource_id: String::new(),
+            operation: "prepare_existing_secrets".to_string(),
+            source: anyhow::anyhow!(e),
+        })
+}
+
+/// Bring every stored secret up to date with the current kind and schemas.
+///
+/// For each secret `v` can read: re-ensure its Gauge bundle with its recorded owner as
+/// maintainer, which adds actions the kind gained since it was sealed (`Audit`); write
+/// missing version-history rows; and seed its audit chain head.
+/// Secrets owned by a non-user label (control-plane seals) have no bundle and skip the ensure.
+///
+/// Runs from [`create_initial_neutrino_groups`] as the boot actor the seeding already uses.
+/// It is never called mid-request. Idempotent.
+///
+/// # Errors
+///
+/// Returns [`NeutrinoError::Service`] when a read or write fails.
+pub async fn prepare_existing_secrets(v: &Valence) -> NeutrinoResult<()> {
+    let secrets = NeutrinoSecret::query(v, valence::use_!(r"When a vault host **starts**, we read each secret's **name and recorded owner**—not the secret itself—to bring its permissions, version history and audit chain up to date."))
+        .await
+        .map_err(|e| NeutrinoError::service("prepare_existing_secrets", e))?;
+    for secret in secrets {
+        let Some(rec) = secret.id() else {
+            continue;
+        };
+        let sid = valence::extract_id_from_record(rec)
+            .map_err(|e| NeutrinoError::service("prepare_existing_secrets", e))?;
+        // The owner field is readable only to System and the owner; skip what this handle
+        // cannot vouch for.
+        let Some(owner) = secret.owner_subject_json().and_then(owner_label_from_json) else {
+            log::info!(
+                "[neutrino] prepare_existing_secrets skip secret_id={sid}: owner not readable"
+            );
+            continue;
+        };
+        ensure_secret_permission_bundle(v, sid.as_str(), secret.name(), owner.as_str()).await?;
+        crate::sealed_store::backfill_version_meta(v, sid.as_str()).await?;
+        crate::instrumentation::backfill_audit_head(v, sid.as_str()).await?;
+    }
+    Ok(())
+}
+
+/// Owner label from a stored `owner_subject_json` (`{"actor": "user:alice"}` or a bare string).
+fn owner_label_from_json(value: &serde_json::Value) -> Option<String> {
+    let label = match value {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Object(obj) => obj.get("actor").and_then(|a| a.as_str())?,
+        _ => return None,
+    };
+    let label = label.trim();
+    (!label.is_empty()).then(|| label.to_string())
 }
 
 /// Fail fast when the Gauge Neutrino catalog was not seeded at boot.
