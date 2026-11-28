@@ -10,6 +10,4 @@ pub use access::{
 #[doc(hidden)]
 pub use audit::set_audit_append_fail_for_tests;
 pub use audit::{append_denial_audit_event, append_valence_audit_event};
-pub(crate) use audit::{
-    append_valence_audit_event_with_detail, backfill_audit_head, delete_audit_head,
-};
+pub(crate) use audit::{append_valence_audit_event_with_detail, backfill_audit_head};

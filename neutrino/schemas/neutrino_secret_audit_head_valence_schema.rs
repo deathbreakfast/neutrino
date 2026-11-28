@@ -23,7 +23,10 @@ valence_schema! {
                 always_allow: [NEUTRINO_SUPER_USER],
                 allow: [NEUTRINO_SECRET_AUDIT_HEAD_ENTITY, SYSTEM_ONLY],
             },
-            delete: { allow: [SYSTEM_ONLY] },
+            delete: {
+                always_allow: [NEUTRINO_SUPER_USER],
+                allow: [NEUTRINO_SECRET_AUDIT_HEAD_ENTITY, SYSTEM_ONLY],
+            },
         },
 
         fields: [
@@ -33,7 +36,12 @@ valence_schema! {
                 primary_key: true,
                 required: true,
             },
+            secret: {
+                r#type: FieldType::Record("neutrino_secret"),
+                required: true,
+            },
             secret_id: {
+                // Bare secret id, for the Gauge check.
                 r#type: FieldType::String,
                 required: true,
             },
@@ -45,6 +53,15 @@ valence_schema! {
             updated_at: {
                 r#type: FieldType::DateTime,
                 required: true,
+            },
+        ],
+
+        connections: [
+            secret: {
+                table: "neutrino_secret",
+                cardinality: HasOne,
+                required: true,
+                on_delete: Cascade,
             },
         ],
     }

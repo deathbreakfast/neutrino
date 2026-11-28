@@ -95,8 +95,13 @@ async fn last_audit_hash_for_secret(v: &Valence, secret_id: &str) -> NeutrinoRes
 }
 
 async fn write_audit_head(v: &Valence, secret_id: &str, head: String) -> NeutrinoResult<()> {
-    let row = NeutrinoSecretAuditHead::new(secret_id.to_string(), head, Utc::now())
-        .map_err(|e| NeutrinoError::service("audit_head", e))?;
+    let row = NeutrinoSecretAuditHead::new(
+        RecordId::new("neutrino_secret", secret_id),
+        secret_id.to_string(),
+        head,
+        Utc::now(),
+    )
+    .map_err(|e| NeutrinoError::service("audit_head", e))?;
     NeutrinoSecretAuditHead::upsert(secret_id, row, v, valence::use_!(r"After **Neutrino appends an audit event** for a secret, we **save that event's id as the secret's latest** so the next event links to it and the tamper-evident chain stays one line. Only the vault's append path writes it."))
         .await
         .map_err(|e| NeutrinoError::service("audit_head", e))?;
@@ -115,14 +120,6 @@ pub async fn backfill_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult
         return Ok(());
     }
     write_audit_head(v, secret_id, head).await
-}
-
-/// Remove the head row for a secret whose audit rows are being removed (vault transfer).
-pub async fn delete_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<()> {
-    NeutrinoSecretAuditHead::delete_now(secret_id, v, valence::use_!(r"When an operator **finishes moving the Neutrino vault**, we delete the old host's **latest audit event id** for each secret so no copy stays behind."))
-        .await
-        .map_err(|e| NeutrinoError::service("audit_head", e))?;
-    Ok(())
 }
 
 async fn append_audit_row(

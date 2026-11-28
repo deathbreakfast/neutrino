@@ -23,10 +23,10 @@ use neutrino::generated::{
     NeutrinoSecretVersionMeta,
 };
 use neutrino::vault::{
-    create_vault_secret, list_secret_abilities, list_secret_activity, list_secret_versions,
-    list_vault_secrets, rename_secret, reveal_vault_secret, rotate_vault_secret, secret_abilities,
-    store_from_valence_for_request, ActivityFilter, Outcome, RefusalReason, RenameDetail,
-    SecretActivityAction,
+    create_vault_secret, delete_vault_secret, list_secret_abilities, list_secret_activity,
+    list_secret_versions, list_vault_secrets, rename_secret, reveal_vault_secret,
+    rotate_vault_secret, secret_abilities, store_from_valence_for_request, ActivityFilter, Outcome,
+    RefusalReason, RenameDetail, SecretActivityAction,
 };
 use neutrino::{actor_can_secret, prepare_existing_secrets, NeutrinoError, RequestActor};
 use valence::{
@@ -578,4 +578,28 @@ async fn list_secret_abilities_matches_secret_abilities_happy_path() {
     assert!(mine[&a].view && mine[&a].audit && !mine[&a].reveal);
     assert!(mine[&b].reveal && !mine[&b].view);
     assert_eq!(mine[&c], neutrino::SecretAbilities::default());
+}
+
+#[tokio::test]
+async fn delete_removes_chain_head_and_version_history_happy_path() {
+    let system = system_valence().await;
+    let sid = create_as_owner(&system, "owner_del", "doomed").await;
+    let owner = session(&system, "owner_del");
+    delete_vault_secret(&session_store(&owner), sid.clone())
+        .await
+        .expect("owner delete on session cascades to satellite rows");
+
+    let head = NeutrinoSecretAuditHead::get(&sid, &system, valence::use_!(r"**Test:** Fixture **Neutrino Secret Audit Head** load for `tests` so the suite can arrange and assert persistence behavior. CI and developers running the suite only."))
+        .await
+        .expect("head read");
+    assert!(head.is_none(), "chain head must go with its secret");
+    let metas = NeutrinoSecretVersionMeta::query(&system, valence::use_!(r"**Test:** Fixture **Neutrino Secret Version Meta** list for `tests` so the suite can arrange and assert persistence behavior. CI and developers running the suite only."))
+        .where_secret_id(StringPredicate::Equals(sid.clone()))
+        .await
+        .expect("meta rows");
+    assert!(metas.is_empty(), "version history must go with its secret");
+    // Audit rows stay (their parent link is nulled) and still form one chain.
+    let links = chain_links(&system, &sid).await;
+    verify_audit_chain(&links).expect("chain verifies after delete");
+    assert_eq!(links.last().map(|l| l.action.as_str()), Some("delete"));
 }

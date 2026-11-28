@@ -26,7 +26,7 @@ use crate::generated::{
     NeutrinoSecret, NeutrinoSecretAuditEvent, NeutrinoSecretAuditEventOutcome,
     NeutrinoSecretVersion, NeutrinoSecretVersionStatus,
 };
-use crate::instrumentation::{backfill_audit_head, delete_audit_head};
+use crate::instrumentation::backfill_audit_head;
 use crate::key_source::clear_master_key_cache;
 use crate::sealed_store::backfill_version_meta;
 use crate::vault_gauge::{delete_secret_permission_bundle, ensure_secret_permission_bundle};
@@ -426,8 +426,8 @@ pub async fn import_bundle(
 /// Delete the exported secrets, versions, audit events and Gauge bundles from this host and
 /// drop the cached master key. The caller removes the key from its own env or file.
 ///
-/// Audit rows are deleted by id because the secret delete only nulls their parent link, and
-/// chain heads because they have no parent link at all.
+/// Audit rows are deleted by id because the secret delete only nulls their parent link;
+/// version history and chain heads go with the secret.
 ///
 /// # Errors
 ///
@@ -439,7 +439,6 @@ pub async fn purge_exported(valence: &Valence, bundle: &TransferBundle) -> Neutr
             .map_err(|e| svc("purge_exported", e))?;
     }
     for s in &bundle.secrets {
-        delete_audit_head(valence, s.id.as_str()).await?;
         // `delete_now` (not queued `delete`): finalize must see the old copy gone before it drops the key.
         NeutrinoSecret::delete_now(s.id.as_str(), valence, valence::use_!(r"When an operator **finishes moving the Neutrino vault**, we delete the old host's secrets and their sealed versions so no copy stays behind."))
             .await

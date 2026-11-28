@@ -699,7 +699,7 @@ pub async fn list_secret_abilities(
     let everything = v.actor().is_system()
         || gauge::super_user::actor_is_super_user(v)
             .await
-            .unwrap_or(false);
+            .map_err(|e| NeutrinoError::service("list_secret_abilities", e))?;
     let mut out: HashMap<String, SecretAbilities> = ids
         .iter()
         .map(|id| {

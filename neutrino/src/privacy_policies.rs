@@ -256,7 +256,8 @@ pub const NEUTRINO_SECRET_AUDIT_EVENT_ENTITY: SecretActionPolicyRaw = SecretActi
     delete: &[],
 };
 
-/// Audit chain head rows: anyone who may append an audit event may read and move the head.
+/// Audit chain head rows: anyone who may append an audit event may read and move the head;
+/// a Delete holder's secret delete cascades to it.
 pub const NEUTRINO_SECRET_AUDIT_HEAD_ENTITY: SecretActionPolicyRaw = SecretActionPolicyRaw {
     rule_name: "neutrino::NEUTRINO_SECRET_AUDIT_HEAD_ENTITY",
     kind: NEUTRINO_SECRET,
@@ -264,7 +265,7 @@ pub const NEUTRINO_SECRET_AUDIT_HEAD_ENTITY: SecretActionPolicyRaw = SecretActio
     read: ResourceAction::WITH_REVEAL,
     create: ResourceAction::WITH_REVEAL,
     update: ResourceAction::WITH_REVEAL,
-    delete: &[],
+    delete: &[ResourceAction::Delete],
 };
 
 /// Version metadata rows (no ciphertext): Read→View, Create→Edit, Delete→Delete.
