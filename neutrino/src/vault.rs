@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use valence::{Model, StringPredicate, Valence};
 
+use crate::audit::prev_ref;
 use crate::canonical_secret_id::canonical_secret_id;
 use crate::error::{NeutrinoError, NeutrinoResult};
 use crate::generated::{NeutrinoSecret, NeutrinoSecretAuditEvent, NeutrinoSecretAuditEventOutcome};
@@ -472,19 +473,44 @@ fn rename_detail(detail: &serde_json::Value) -> Option<RenameDetail> {
     serde_json::from_value(detail.clone()).ok()
 }
 
-/// Opaque activity cursor: `<unix seconds>|<event id>` of the last row returned.
-fn encode_cursor(at: DateTime<Utc>, id: &str) -> String {
-    format!("{}|{id}", at.timestamp())
+/// Opaque activity cursor: `<unix seconds>|<chain position>` of the last row returned.
+fn encode_cursor(at: DateTime<Utc>, seq: u64) -> String {
+    format!("{}|{seq}", at.timestamp())
 }
 
-fn decode_cursor(cursor: &str) -> NeutrinoResult<(i64, String)> {
+fn decode_cursor(cursor: &str) -> NeutrinoResult<(i64, u64)> {
     let invalid = || NeutrinoError::validation("Cursor", "Cursor is not valid.");
-    let (secs, id) = cursor.split_once('|').ok_or_else(invalid)?;
+    let (secs, seq) = cursor.split_once('|').ok_or_else(invalid)?;
     let secs = secs.parse::<i64>().map_err(|_| invalid())?;
-    if id.is_empty() {
-        return Err(invalid());
+    let seq = seq.parse::<u64>().map_err(|_| invalid())?;
+    Ok((secs, seq))
+}
+
+/// Each event's position along the secret's chain, counting from 1 at the oldest; events off
+/// the chain are left out (they sort as 0).
+///
+/// SQLite keeps whole seconds, so events in one second tie on time; the chain says which
+/// came first.
+fn chain_positions(events: &[NeutrinoSecretAuditEvent]) -> HashMap<String, u64> {
+    let mut next: HashMap<String, String> = HashMap::new();
+    for e in events {
+        if let Some(rid) = e.id() {
+            next.entry(prev_ref(e.prev_event_hash()).to_string())
+                .or_insert_with(|| rid.id().to_string());
+        }
     }
-    Ok((secs, id.to_string()))
+    let mut positions = HashMap::new();
+    let mut cursor = "genesis".to_string();
+    let mut n = 0_u64;
+    while let Some(id) = next.get(&cursor) {
+        if positions.contains_key(id) {
+            break;
+        }
+        n += 1;
+        positions.insert(id.clone(), n);
+        cursor.clone_from(id);
+    }
+    positions
 }
 
 /// Lists a secret's stored versions, newest first, without their values.
@@ -554,7 +580,8 @@ pub async fn list_secret_activity(
         .where_secret_id(StringPredicate::Equals(sid.clone()))
         .await
         .map_err(|e| NeutrinoError::service("list_secret_activity", e))?;
-    let mut rows: Vec<(String, SecretActivityRow)> = Vec::new();
+    let positions = chain_positions(&events);
+    let mut rows: Vec<(u64, SecretActivityRow)> = Vec::new();
     for e in events {
         let Some(action) = activity_action(e.action(), e.outcome()) else {
             continue;
@@ -567,7 +594,11 @@ pub async fn list_secret_activity(
         {
             continue;
         }
-        let id = e.id().map(|r| r.id().to_string()).unwrap_or_default();
+        let seq = e
+            .id()
+            .and_then(|r| positions.get(r.id().to_string().as_str()))
+            .copied()
+            .unwrap_or(0);
         let outcome = if action == SecretActivityAction::ReadRefused {
             Outcome::Refused {
                 reason: refusal_reason(e.error_message()),
@@ -583,7 +614,7 @@ pub async fn list_secret_activity(
             .then(|| rename_detail(e.detail()))
             .flatten();
         rows.push((
-            id,
+            seq,
             SecretActivityRow {
                 at: *e.ts(),
                 actor: display_actor(e.actor()),
@@ -597,23 +628,24 @@ pub async fn list_secret_activity(
     Ok(page_rows(rows, after, limit))
 }
 
-/// Sort newest first (ties by id, descending), skip through `after`, take `limit`.
+/// Sort newest first (same-second ties by chain position), skip through `after`, take
+/// `limit`.
 fn page_rows(
-    mut rows: Vec<(String, SecretActivityRow)>,
-    after: Option<(i64, String)>,
+    mut rows: Vec<(u64, SecretActivityRow)>,
+    after: Option<(i64, u64)>,
     limit: u32,
 ) -> Page<SecretActivityRow> {
-    rows.sort_by(|(ida, a), (idb, b)| b.at.cmp(&a.at).then_with(|| idb.cmp(ida)));
+    rows.sort_by(|(sa, a), (sb, b)| b.at.cmp(&a.at).then_with(|| sb.cmp(sa)));
     let limit = usize::try_from(limit.clamp(1, MAX_ACTIVITY_PAGE)).unwrap_or(1);
-    let start = after.map_or(0, |(secs, id)| {
+    let start = after.map_or(0, |key| {
         rows.iter()
-            .position(|(rid, r)| (r.at.timestamp(), rid.as_str()) < (secs, id.as_str()))
+            .position(|(seq, r)| (r.at.timestamp(), *seq) < key)
             .unwrap_or(rows.len())
     });
     let remaining = rows.len().saturating_sub(start);
-    let page: Vec<(String, SecretActivityRow)> = rows.into_iter().skip(start).take(limit).collect();
+    let page: Vec<(u64, SecretActivityRow)> = rows.into_iter().skip(start).take(limit).collect();
     let next_cursor = (remaining > limit)
-        .then(|| page.last().map(|(id, r)| encode_cursor(r.at, id)))
+        .then(|| page.last().map(|(seq, r)| encode_cursor(r.at, *seq)))
         .flatten();
     Page {
         items: page.into_iter().map(|(_, r)| r).collect(),
@@ -943,19 +975,17 @@ mod secret_page_tests {
     #[test]
     fn cursor_round_trips_and_rejects_garbage_sad() {
         let at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
-        let c = encode_cursor(at, "abc");
-        assert_eq!(
-            decode_cursor(&c).unwrap(),
-            (1_700_000_000, "abc".to_string())
-        );
+        let c = encode_cursor(at, 7);
+        assert_eq!(decode_cursor(&c).unwrap(), (1_700_000_000, 7));
         assert!(decode_cursor("nope").is_err());
-        assert!(decode_cursor("x|abc").is_err());
+        assert!(decode_cursor("x|3").is_err());
         assert!(decode_cursor("12|").is_err());
+        assert!(decode_cursor("12|abc").is_err());
     }
 
     #[test]
     fn page_rows_walks_newest_first_happy_path() {
-        let rows: Vec<_> = (1..=5).map(|i| (format!("e{i}"), row(i))).collect();
+        let rows: Vec<_> = (1_i64..=5).map(|i| (i.unsigned_abs(), row(i))).collect();
         let first = page_rows(rows.clone(), None, 2);
         let secs: Vec<i64> = first.items.iter().map(|r| r.at.timestamp()).collect();
         assert_eq!(secs, vec![5, 4]);
@@ -970,20 +1000,24 @@ mod secret_page_tests {
     }
 
     #[test]
-    fn page_rows_breaks_same_second_ties_by_id() {
-        let rows = vec![("a".to_string(), row(7)), ("b".to_string(), row(7))];
+    fn page_rows_breaks_same_second_ties_by_chain_position() {
+        let mut created = row(7);
+        created.action = SecretActivityAction::Created;
+        let mut renamed = row(7);
+        renamed.action = SecretActivityAction::Renamed;
+        let rows = vec![(2, renamed), (1, created)];
         let first = page_rows(rows.clone(), None, 1);
-        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].action, SecretActivityAction::Renamed);
         let after = decode_cursor(first.next_cursor.as_deref().unwrap()).unwrap();
-        assert_eq!(after.1, "b");
+        assert_eq!(after.1, 2);
         let second = page_rows(rows, Some(after), 1);
-        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.items[0].action, SecretActivityAction::Created);
         assert_eq!(second.next_cursor, None);
     }
 
     #[test]
     fn page_rows_clamps_limit() {
-        let rows: Vec<_> = (0..300).map(|i| (format!("e{i:03}"), row(i))).collect();
+        let rows: Vec<_> = (0_i64..300).map(|i| (i.unsigned_abs(), row(i))).collect();
         assert_eq!(page_rows(rows.clone(), None, 0).items.len(), 1);
         assert_eq!(
             page_rows(rows, None, 10_000).items.len(),

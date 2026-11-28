@@ -138,6 +138,7 @@ async fn seed_vault_permission(permission_name: &str) -> VaultPermWorld {
 
     let permission = service::create_permission(
         PermissionCreateInput {
+            display_name: String::new(),
             name: permission_name.to_string(),
             description: format!("vault server fn gate: {permission_name}"),
             owners_group_id: group_id,

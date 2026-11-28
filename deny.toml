@@ -6,6 +6,9 @@ yanked = "warn"
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; transitive via leptos (either_of)" },
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; transitive via leptos_macro" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no successor release; used fleet-wide for timestamps; temporary until the fleet moves off chrono (security:RUSTSEC-2026-0543)" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no successor release; transitive via the chrono stack; temporary until the fleet moves off chrono (security:RUSTSEC-2026-0555)" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys fix needs 0.39 but sqlx 0.8.6 (via valence-backend-sqlite) pins 0.30; temporary until valence moves to a sqlx that allows it (security:RUSTSEC-2026-0459)" },
 ]
 
 [licenses]
