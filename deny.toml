@@ -61,4 +61,8 @@ allow-git = [
     "https://github.com/unified-field-dev/uf-notifications",
     "https://github.com/unified-field-dev/unified-field-product",
     "https://github.com/unified-field-dev/valence",
+    # Temporary: Gauge's usability-pass API (ResourceAction::Audit, held-resources query)
+    # is merged on the fork only. Drop this line when the gauge pin moves back to
+    # unified-field-dev/gauge at fleet publish.
+    "https://github.com/deathbreakfast/gauge",
 ]

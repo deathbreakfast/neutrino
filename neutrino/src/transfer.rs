@@ -96,8 +96,8 @@ pub struct TransferAuditEvent {
     pub error_message: String,
     /// Event time.
     pub ts: DateTime<Utc>,
-    /// Extra facts outside the hash (a rename's names); `null` for most events and for
-    /// bundles exported before the field existed.
+    /// Extra facts outside the hash (a rename's names); `{}` or `null` when there are none
+    /// (`null` for bundles exported before the field existed).
     #[serde(default)]
     pub detail: serde_json::Value,
 }
@@ -400,7 +400,11 @@ pub async fn import_bundle(
             outcome_parse(e.outcome.as_str())?,
             e.error_message.clone(),
             e.ts,
-            e.detail.clone(),
+            if e.detail.is_null() {
+                serde_json::json!({})
+            } else {
+                e.detail.clone()
+            },
         )
         .map_err(|e| svc("import_bundle", e))?;
         NeutrinoSecretAuditEvent::upsert(e.id.as_str(), row, valence, valence::use_!(r"When an operator **moves the Neutrino vault to a new host**, we save the **audit events** exactly as received so the tamper-evident chain still verifies."))

@@ -937,6 +937,7 @@ mod secret_page_tests {
             })
         );
         assert_eq!(rename_detail(&serde_json::Value::Null), None);
+        assert_eq!(rename_detail(&serde_json::json!({})), None);
     }
 
     #[test]

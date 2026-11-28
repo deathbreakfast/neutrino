@@ -69,6 +69,12 @@ async fn scan_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<String>
 
 const GENESIS: &str = "genesis";
 
+/// `detail` for events that carry none. An empty object, because SQLite stores the column
+/// NOT NULL on tables it creates (rows written before the column existed read back null).
+fn no_detail() -> serde_json::Value {
+    serde_json::json!({})
+}
+
 /// Stored chain head for `secret_id`, readable by anyone who may append to the chain.
 async fn stored_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<Option<String>> {
     let row = NeutrinoSecretAuditHead::get(secret_id, v, valence::use_!(r"Before **Neutrino appends an audit event** for a secret, we **load the secret's latest event id** so the new event links to it and the tamper-evident chain stays one line. Only the vault's append path reads it."))
@@ -195,7 +201,7 @@ pub async fn append_valence_audit_event(
         version,
         outcome,
         error_message,
-        serde_json::Value::Null,
+        no_detail(),
     )
     .await
 }
@@ -238,7 +244,7 @@ pub async fn append_denial_audit_event(
         version,
         "denied",
         error_message,
-        serde_json::Value::Null,
+        no_detail(),
     )
     .await
 }
