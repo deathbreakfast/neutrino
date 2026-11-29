@@ -1,5 +1,5 @@
 //! Neutrino interactive paths must not mid-request elevate to `Actor::System`
-//! (denial audit requires an already-System host sink — no rebind).
+//! (denial audit rows append under the caller's own Valence — no rebind).
 #![cfg(feature = "ssr")]
 #![allow(missing_docs)]
 

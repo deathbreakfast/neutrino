@@ -5,7 +5,9 @@ use valence::{Model, RecordId, StringPredicate, Valence};
 
 use crate::audit::hash_event;
 use crate::error::{NeutrinoError, NeutrinoResult};
-use crate::generated::{NeutrinoSecretAuditEvent, NeutrinoSecretAuditEventOutcome};
+use crate::generated::{
+    NeutrinoSecretAuditEvent, NeutrinoSecretAuditEventOutcome, NeutrinoSecretAuditHead,
+};
 
 #[cfg(debug_assertions)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +36,10 @@ fn audit_outcome(outcome: &str) -> NeutrinoSecretAuditEventOutcome {
     }
 }
 
-async fn last_audit_hash_for_secret(v: &Valence, secret_id: &str) -> NeutrinoResult<String> {
+/// Chain head from the audit rows themselves. Only callers who can read every row of the
+/// secret (System at boot, owners, See activity holders) get the true head this way, so it
+/// runs only to seed [`NeutrinoSecretAuditHead`] and for secrets that have no head row yet.
+async fn scan_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<String> {
     let rows = NeutrinoSecretAuditEvent::query(v, valence::use_!(r"In **instrumentation**, we **list Neutrino Secret Audit Event** so the product can show or process the matching set for this workflow. Callers allowed for **instrumentation** use the list; it is not a public dump of every field to anonymous visitors."))
         .where_secret_id(StringPredicate::Equals(secret_id.to_string()))
         .await
@@ -59,7 +64,62 @@ async fn last_audit_hash_for_secret(v: &Valence, secret_id: &str) -> NeutrinoRes
     Ok(heads
         .pop()
         .map(|(_, id)| id)
-        .unwrap_or_else(|| "genesis".to_string()))
+        .unwrap_or_else(|| GENESIS.to_string()))
+}
+
+const GENESIS: &str = "genesis";
+
+/// `detail` for events that carry none. An empty object, because SQLite stores the column
+/// NOT NULL on tables it creates (rows written before the column existed read back null).
+fn no_detail() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+/// Stored chain head for `secret_id`, readable by anyone who may append to the chain.
+async fn stored_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<Option<String>> {
+    let row = NeutrinoSecretAuditHead::get(secret_id, v, valence::use_!(r"Before **Neutrino appends an audit event** for a secret, we **load the secret's latest event id** so the new event links to it and the tamper-evident chain stays one line. Only the vault's append path reads it."))
+        .await
+        .map_err(|e| NeutrinoError::service("audit_head", e))?;
+    Ok(row.map(|r| r.head().clone()))
+}
+
+/// The id the next event links to.
+///
+/// Read from the head row the append path itself writes, so it does not depend on whether
+/// the caller may read the audit rows (an Edit-only rotate must not restart at `genesis`).
+async fn last_audit_hash_for_secret(v: &Valence, secret_id: &str) -> NeutrinoResult<String> {
+    match stored_audit_head(v, secret_id).await? {
+        Some(head) => Ok(head),
+        None => scan_audit_head(v, secret_id).await,
+    }
+}
+
+async fn write_audit_head(v: &Valence, secret_id: &str, head: String) -> NeutrinoResult<()> {
+    let row = NeutrinoSecretAuditHead::new(
+        RecordId::new("neutrino_secret", secret_id),
+        secret_id.to_string(),
+        head,
+        Utc::now(),
+    )
+    .map_err(|e| NeutrinoError::service("audit_head", e))?;
+    NeutrinoSecretAuditHead::upsert(secret_id, row, v, valence::use_!(r"After **Neutrino appends an audit event** for a secret, we **save that event's id as the secret's latest** so the next event links to it and the tamper-evident chain stays one line. Only the vault's append path writes it."))
+        .await
+        .map_err(|e| NeutrinoError::service("audit_head", e))?;
+    Ok(())
+}
+
+/// Seed the head row from the existing audit rows when the secret has none.
+///
+/// Boot backfill and vault import call this with the handle that can read the whole chain.
+pub async fn backfill_audit_head(v: &Valence, secret_id: &str) -> NeutrinoResult<()> {
+    if stored_audit_head(v, secret_id).await?.is_some() {
+        return Ok(());
+    }
+    let head = scan_audit_head(v, secret_id).await?;
+    if head == GENESIS {
+        return Ok(());
+    }
+    write_audit_head(v, secret_id, head).await
 }
 
 async fn append_audit_row(
@@ -70,6 +130,7 @@ async fn append_audit_row(
     version: i64,
     outcome: &str,
     error_message: &str,
+    detail: serde_json::Value,
 ) -> NeutrinoResult<()> {
     #[cfg(debug_assertions)]
     if AUDIT_APPEND_FAIL_FOR_TESTS.load(Ordering::SeqCst) {
@@ -101,18 +162,25 @@ async fn append_audit_row(
         audit_outcome(outcome),
         error_message.to_string(),
         ts,
+        detail,
     )
     .map_err(|e| NeutrinoError::service("audit_append", e))?;
     NeutrinoSecretAuditEvent::upsert(ev_hash.as_str(), ev, valence, valence::use_!(r"When **instrumentation** needs to persist work, we **save Neutrino Secret Audit Event** so the next step in that feature can continue with the latest values. People and services allowed for **instrumentation** use this data for that workflow—not as a general export of unrelated personal fields."))
         .await
         .map_err(|e| NeutrinoError::service("audit_append", e))?;
-    Ok(())
+    let head = RecordId::new("neutrino_secret_audit_event", ev_hash.as_str()).to_string();
+    write_audit_head(valence, secret_id, head).await
 }
 
 /// Append one chained audit row (put/get/reveal/rotate/delete) under the caller's Valence.
 ///
-/// Success-path rows require the session actor to pass parent-secret Update via
-/// `defer_to_edge` on the audit schema. Denied reads use [`append_denial_audit_event`].
+/// The caller needs some action on the secret (the audit schema's create rule), or System.
+/// The chain head comes from the head row the append itself writes, so the caller does not
+/// need to read the audit rows. Denied reads use [`append_denial_audit_event`].
+///
+/// # Errors
+///
+/// Returns [`NeutrinoError::Service`] when the head read or either write fails.
 pub async fn append_valence_audit_event(
     valence: &Valence,
     actor: &str,
@@ -130,37 +198,50 @@ pub async fn append_valence_audit_event(
         version,
         outcome,
         error_message,
+        no_detail(),
     )
     .await
 }
 
-/// Append a denial audit row. Requires an already-System Valence (host-supplied sink).
+/// Append one chained audit row carrying `detail` (outside the hash), such as a rename's
+/// old and new names. Same access rule as [`append_valence_audit_event`].
+pub async fn append_valence_audit_event_with_detail(
+    valence: &Valence,
+    actor: &str,
+    action: &str,
+    secret_id: &str,
+    version: i64,
+    detail: serde_json::Value,
+) -> NeutrinoResult<()> {
+    append_audit_row(valence, actor, action, secret_id, version, "ok", "", detail).await
+}
+
+/// Append a denial audit row under the caller's own Valence.
 ///
-/// Denied actors cannot Update the parent secret, so `defer_to_edge` create cannot
-/// succeed under the session actor. Callers must not mid-request elevate — pass the
-/// System handle constructed at store boot instead.
+/// The audit schema lets anyone holding an action on the secret append, so a View-only
+/// reader's refused reveal records its denial under their session; nothing elevates. A
+/// caller with no action on the secret at all cannot append, and the vault logs that instead.
+///
+/// # Errors
+///
+/// Returns [`NeutrinoError::Service`] when the head read or either write fails.
 pub async fn append_denial_audit_event(
-    system_valence: &Valence,
+    valence: &Valence,
     actor: &str,
     action: &str,
     secret_id: &str,
     version: i64,
     error_message: &str,
 ) -> NeutrinoResult<()> {
-    if !system_valence.actor().is_system() {
-        return Err(NeutrinoError::service(
-            "audit_denial",
-            anyhow::anyhow!("denial audit requires an already-System Valence sink"),
-        ));
-    }
     append_audit_row(
-        system_valence,
+        valence,
         actor,
         action,
         secret_id,
         version,
         "denied",
         error_message,
+        no_detail(),
     )
     .await
 }

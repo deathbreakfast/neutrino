@@ -127,6 +127,10 @@ name = "vault_gauge_authz"
 required-features = ["rbac-tests"]
 
 [[test]]
+name = "vault_secret_page"
+required-features = ["rbac-tests"]
+
+[[test]]
 name = "vault_server_rbac"
 required-features = ["rbac-tests"]
 
